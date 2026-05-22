@@ -4,6 +4,7 @@ import './App.css'
 type SourceHealth = 'healthy' | 'degraded' | 'failed' | 'unknown'
 type PipelineHealth = 'idle' | 'healthy' | 'degraded' | 'stalled' | 'failed'
 type AlertSeverity = 'info' | 'warning' | 'critical'
+type StageState = 'healthy' | 'degraded' | 'failed' | 'idle'
 
 interface PipelineDefinition {
   id: string
@@ -84,6 +85,74 @@ async function fetchJson<T>(path: string, options?: RequestInit): Promise<T> {
 
 function formatPercent(value: number): string {
   return `${(value * 100).toFixed(1)}%`
+}
+
+function toStageState(value: SourceHealth | undefined): StageState {
+  if (!value || value === 'unknown') {
+    return 'idle'
+  }
+
+  return value
+}
+
+function getDownstreamState(health: PipelineHealth | undefined): StageState {
+  if (!health || health === 'idle') {
+    return 'idle'
+  }
+
+  if (health === 'failed' || health === 'stalled') {
+    return 'failed'
+  }
+
+  if (health === 'degraded') {
+    return 'degraded'
+  }
+
+  return 'healthy'
+}
+
+function getLinkState(from: StageState, to: StageState, endToEndHealth: PipelineHealth | undefined): 'flowing' | 'warning' | 'blocked' | 'idle' {
+  if (from === 'failed' || to === 'failed') {
+    return 'blocked'
+  }
+
+  if (from === 'degraded' || to === 'degraded') {
+    return 'warning'
+  }
+
+  if (endToEndHealth === 'healthy' && from === 'healthy' && to === 'healthy') {
+    return 'flowing'
+  }
+
+  return 'idle'
+}
+
+function getFlowSummary(pipeline: PipelineView): string {
+  const kafka = toStageState(pipeline.health?.kafkaHealth)
+  const faas = toStageState(pipeline.health?.faasHealth)
+  const downstream = getDownstreamState(pipeline.health?.endToEndHealth)
+
+  if (kafka === 'failed' || kafka === 'degraded') {
+    return `Kafka is ${kafka}`
+  }
+
+  if (faas === 'failed' || faas === 'degraded') {
+    return `FaaS is ${faas}`
+  }
+
+  if (downstream === 'failed' || downstream === 'degraded') {
+    return `Downstream is ${downstream}`
+  }
+
+  return 'Data is flowing normally'
+}
+
+function isFlowHealthy(pipeline: PipelineView): boolean {
+  return (
+    pipeline.health?.endToEndHealth === 'healthy' &&
+    toStageState(pipeline.health?.kafkaHealth) === 'healthy' &&
+    toStageState(pipeline.health?.faasHealth) === 'healthy'
+  )
 }
 
 function App() {
@@ -188,6 +257,11 @@ function App() {
           <div className="pipeline-list">
             {pipelines.map((pipeline) => {
               const isActive = selectedPipeline?.definition.id === pipeline.definition.id
+              const kafkaStage = toStageState(pipeline.health?.kafkaHealth)
+              const faasStage = toStageState(pipeline.health?.faasHealth)
+              const downstreamStage = getDownstreamState(pipeline.health?.endToEndHealth)
+              const leftLink = getLinkState(kafkaStage, faasStage, pipeline.health?.endToEndHealth)
+              const rightLink = getLinkState(faasStage, downstreamStage, pipeline.health?.endToEndHealth)
               return (
                 <button
                   key={pipeline.definition.id}
@@ -202,6 +276,30 @@ function App() {
                     </span>
                   </div>
                   <p>{pipeline.health?.summary ?? 'No health data yet.'}</p>
+                  <div className="flow-visual" aria-label={`${pipeline.definition.name} stage health`}>
+                    <span className="flow-label">{getFlowSummary(pipeline)}</span>
+                    <div className="flow-row compact">
+                      <span className={`flow-stage ${kafkaStage}`}>Kafka</span>
+                      <div className={`flow-link ${leftLink}`}>
+                        {leftLink === 'flowing' ? (
+                          <>
+                            <span className="flow-packet packet-1"></span>
+                            <span className="flow-packet packet-2"></span>
+                          </>
+                        ) : null}
+                      </div>
+                      <span className={`flow-stage ${faasStage}`}>FaaS</span>
+                      <div className={`flow-link ${rightLink}`}>
+                        {rightLink === 'flowing' ? (
+                          <>
+                            <span className="flow-packet packet-1"></span>
+                            <span className="flow-packet packet-2"></span>
+                          </>
+                        ) : null}
+                      </div>
+                      <span className={`flow-stage ${downstreamStage}`}>Output</span>
+                    </div>
+                  </div>
                   <div className="pipeline-meta">
                     <span>Owner: {pipeline.definition.ownerTeam}</span>
                     <span>Topic: {pipeline.definition.sourceTopic}</span>
@@ -222,6 +320,86 @@ function App() {
               <article className="detail-card">
                 <h3>{selectedPipeline.definition.name}</h3>
                 <p>{selectedPipeline.health?.summary ?? 'No health summary available.'}</p>
+                {isFlowHealthy(selectedPipeline) ? (
+                  <div className="flow-panel healthy-compact" aria-label={`${selectedPipeline.definition.name} healthy flow`}>
+                    <div className="flow-panel-header">
+                      <span>{getFlowSummary(selectedPipeline)}</span>
+                    </div>
+                    <div className="healthy-flow-inline">
+                      <span className="healthy-node">Kafka</span>
+                      <div className="flow-link flowing compact-inline">
+                        <span className="flow-packet packet-1"></span>
+                        <span className="flow-packet packet-2"></span>
+                        <span className="flow-packet packet-3"></span>
+                      </div>
+                      <span className="healthy-node">FaaS</span>
+                      <div className="flow-link flowing compact-inline">
+                        <span className="flow-packet packet-1"></span>
+                        <span className="flow-packet packet-2"></span>
+                        <span className="flow-packet packet-3"></span>
+                      </div>
+                      <span className="healthy-node">Output</span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flow-panel" aria-label={`${selectedPipeline.definition.name} pipeline path`}>
+                    <div className="flow-panel-header">
+                      <span>{getFlowSummary(selectedPipeline)}</span>
+                    </div>
+                    <div className="flow-row">
+                      <div className={`flow-stage large ${toStageState(selectedPipeline.health?.kafkaHealth)}`}>
+                        <strong>Kafka</strong>
+                        <small>{selectedPipeline.health?.kafkaHealth ?? 'unknown'}</small>
+                      </div>
+                      <div
+                        className={`flow-link wide ${getLinkState(
+                          toStageState(selectedPipeline.health?.kafkaHealth),
+                          toStageState(selectedPipeline.health?.faasHealth),
+                          selectedPipeline.health?.endToEndHealth,
+                        )}`}
+                      >
+                        {getLinkState(
+                          toStageState(selectedPipeline.health?.kafkaHealth),
+                          toStageState(selectedPipeline.health?.faasHealth),
+                          selectedPipeline.health?.endToEndHealth,
+                        ) === 'flowing' ? (
+                          <>
+                            <span className="flow-packet packet-1"></span>
+                            <span className="flow-packet packet-2"></span>
+                            <span className="flow-packet packet-3"></span>
+                          </>
+                        ) : null}
+                      </div>
+                      <div className={`flow-stage large ${toStageState(selectedPipeline.health?.faasHealth)}`}>
+                        <strong>FaaS</strong>
+                        <small>{selectedPipeline.health?.faasHealth ?? 'unknown'}</small>
+                      </div>
+                      <div
+                        className={`flow-link wide ${getLinkState(
+                          toStageState(selectedPipeline.health?.faasHealth),
+                          getDownstreamState(selectedPipeline.health?.endToEndHealth),
+                          selectedPipeline.health?.endToEndHealth,
+                        )}`}
+                      >
+                        {getLinkState(
+                          toStageState(selectedPipeline.health?.faasHealth),
+                          getDownstreamState(selectedPipeline.health?.endToEndHealth),
+                          selectedPipeline.health?.endToEndHealth,
+                        ) === 'flowing' ? (
+                          <>
+                            <span className="flow-packet packet-1"></span>
+                            <span className="flow-packet packet-2"></span>
+                            <span className="flow-packet packet-3"></span>
+                          </>
+                        ) : null}
+                      </div>
+                      <div className={`flow-stage large ${getDownstreamState(selectedPipeline.health?.endToEndHealth)}`}>
+                        <strong>Downstream</strong>
+                        <small>{selectedPipeline.health?.endToEndHealth ?? 'idle'}</small>
+                      </div>
+                    </div>
+                  </div>
+                )}
                 <dl>
                   <div>
                     <dt>Kafka Health</dt>
